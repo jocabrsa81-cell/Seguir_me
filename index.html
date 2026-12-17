@@ -52,6 +52,7 @@
   <div class="bar">
     <div class="info" id="info">A iniciar…</div>
     <button class="grey" id="btnQr" hidden>QR</button>
+    <button class="grey" id="btnNorth" title="Rodar o mapa"><span id="nArrow" style="display:inline-block;transition:transform .4s">⬆</span><small>N</small></button>
     <button class="grey" id="btnCenter">Centrar</button>
     <button class="grey" id="btnStop">Sair</button>
   </div>
@@ -68,6 +69,7 @@
 </section>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/leaflet-rotate@0.2.8/dist/leaflet-rotate.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
@@ -105,7 +107,9 @@ let map, leadMk, meMk, trail, turnLayer, follow=true, mode=null, trip=null, watc
 function icon(color){return L.divIcon({className:'',html:`<div class="dot" style="background:${color}"></div>`,iconSize:[22,22],iconAnchor:[11,11]});}
 function startMap(){
   $('home').classList.remove('on'); $('app').classList.add('on');
-  map=L.map('map',{zoomControl:false}).setView([49.6,6.1],13);
+  map=L.map('map',{zoomControl:false,rotate:true,touchRotate:false,rotateControl:false,bearing:0}).setView([49.6,6.1],13);
+  map.on('rotate',()=>$('nArrow').style.transform='rotate('+map.getBearing()+'deg)');
+  setNorthBtn();
   L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap'}).addTo(map);
   trail=L.polyline([],{color:'#f97316',weight:6,opacity:.85}).addTo(map);
   turnLayer=L.layerGroup().addTo(map);
@@ -119,6 +123,28 @@ function recenter(){
   else if(pts.length===1) map.setView(pts[0],17);
 }
 function banner(t,ms=5000){const b=$('turnBanner');b.textContent=t;b.classList.add('on');clearTimeout(b._t);b._t=setTimeout(()=>b.classList.remove('on'),ms);}
+// ---------- mapa virado para onde se anda ----------
+let headUp=true; try{headUp=localStorage.getItem('headUp')!=='0'}catch(e){}
+let headRef=null, curHeading=null;
+function trackHeading(pt,c){
+  let h=null;
+  if(c && c.heading!=null && !isNaN(c.heading) && c.speed>2) h=c.heading;     // GPS dá a direção quando há andamento
+  else if(headRef && dist(headRef,pt)>=15) h=bearing(headRef,pt);
+  if(!headRef || dist(headRef,pt)>=15) headRef=pt;
+  if(h==null) return;
+  curHeading=h;
+  if(!headUp) return;
+  const target=(360-h)%360, now=(map.getBearing()+360)%360;
+  let d=Math.abs(target-now); d=Math.min(d,360-d);
+  if(d>8) map.setBearing(target);
+}
+function setNorthBtn(){ $('btnNorth').style.background = headUp ? '#2563eb' : '#475569'; }
+function toggleHeadUp(){
+  headUp=!headUp; try{localStorage.setItem('headUp',headUp?'1':'0')}catch(e){}
+  if(headUp && curHeading!=null) map.setBearing((360-curHeading)%360);
+  if(!headUp) map.setBearing(0);
+  setNorthBtn(); banner(headUp?'Mapa virado para onde vais':'Norte para cima',2000);
+}
 const arrow = d => d==='direita' ? '➡️' : '⬅️';
 
 // ---------- carrinha da frente ----------
@@ -141,7 +167,7 @@ function onLeadPos(p){
   const c=p.coords; if(c.accuracy>35) return;
   const pt={lat:c.latitude,lng:c.longitude,t:Date.now()};
   if(!leadMk){leadMk=L.marker(pt,{icon:icon('#f97316')}).addTo(map);map.setView(pt,17);}
-  leadMk.setLatLng(pt); if(follow) map.panTo(pt);
+  leadMk.setLatLng(pt); trackHeading(pt,c); if(follow) map.panTo(pt);
   const kmh=c.speed!=null?Math.round(c.speed*3.6):null;
   $('info').textContent='Código '+trip+(kmh!=null?' · '+kmh+' km/h':'')+' · a enviar';
   const now=Date.now();
@@ -200,7 +226,7 @@ function onMyPos(p){
   if(p.coords.accuracy>40) return;
   me={lat:p.coords.latitude,lng:p.coords.longitude};
   if(!meMk){meMk=L.marker(me,{icon:icon('#3b82f6')}).addTo(map);recenter();}
-  meMk.setLatLng(me); updateInfo(); if(follow) recenter();
+  meMk.setLatLng(me); trackHeading(me,p.coords); updateInfo(); if(follow) recenter();
   // avisa quando chegamos perto de uma curva onde a da frente virou
   const next=turns.find(t=>!t.done);
   if(next){
@@ -226,7 +252,7 @@ $('btnJoin').onclick=()=>{const c=$('codeIn').value; if(c.trim().length!==6){$('
   speak('Ligado. Vou avisar quando a carrinha da frente virar.'); vibrate(100);   // o toque desbloqueia a voz e a vibração
   startFollow(c);};
 $('btnQr').onclick=showQr; $('btnQrClose').onclick=()=>$('qrBox').classList.remove('on');
-$('btnCenter').onclick=recenter;
+$('btnCenter').onclick=recenter; $('btnNorth').onclick=toggleHeadUp;
 $('btnStop').onclick=()=>{
   if(!confirm('Terminar?')) return;
   if(mode==='lead'&&db) db.ref('trips/'+trip+'/active').set(false);
