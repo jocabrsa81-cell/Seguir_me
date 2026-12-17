@@ -222,7 +222,9 @@ function updateInfo(){
 // ---------- botões ----------
 $('btnLead').onclick=startLead;
 $('btnScan').onclick=()=>{$('homeMsg').textContent='Abre a câmara normal do telemóvel e aponta ao QR da outra carrinha. Ou escreve o código em baixo.';};
-$('btnJoin').onclick=()=>{const c=$('codeIn').value; if(c.trim().length===6) startFollow(c); else $('homeMsg').textContent='O código tem 6 letras.';};
+$('btnJoin').onclick=()=>{const c=$('codeIn').value; if(c.trim().length!==6){$('homeMsg').textContent='O código tem 6 letras.';return;}
+  speak('Ligado. Vou avisar quando a carrinha da frente virar.'); vibrate(100);   // o toque desbloqueia a voz e a vibração
+  startFollow(c);};
 $('btnQr').onclick=showQr; $('btnQrClose').onclick=()=>$('qrBox').classList.remove('on');
 $('btnCenter').onclick=recenter;
 $('btnStop').onclick=()=>{
@@ -232,7 +234,8 @@ $('btnStop').onclick=()=>{
   location.href=location.pathname;
 };
 const q=new URLSearchParams(location.search).get('seguir');
-if(q) startFollow(q);
+if(q){ $('codeIn').value=q.toUpperCase(); $('btnJoin').textContent='▶ Começar a seguir';
+  $('btnJoin').className='big follow'; $('homeMsg').textContent='Código '+q.toUpperCase()+' recebido. Toca em Começar a seguir.'; }
 if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
 </script>
 </body>
