@@ -146,6 +146,89 @@ function toggleHeadUp(){
   setNorthBtn(); banner(headUp?'Mapa virado para onde vais':'Norte para cima',2000);
 }
 const arrow = d => d==='direita' ? '➡️' : '⬅️';
+const ORD=['','primeira','segunda','terceira','quarta','quinta','sexta','sétima','oitava'];
+const ord = n => ORD[n] || (n+'.ª');
+const evShort = v => v.exit ? '🔄 '+v.exit+'.ª saída' : arrow(v.dir)+' '+v.dir;
+const metros = m => fmt(m).replace(' m',' metros').replace(' km',' quilómetros');
+function addEvMarker(v,s){
+  L.marker(v,{icon:L.divIcon({className:'',html:`<div style="font-size:${s}px;white-space:nowrap;font-weight:800;color:#fff;text-shadow:0 0 4px #000">${v.exit?'🔄'+v.exit:arrow(v.dir)}</div>`,iconSize:[s*2,s],iconAnchor:[s,s/2]})}).addTo(turnLayer);
+}
+
+// ---------- rotundas (dados do OpenStreetMap, via Overpass) ----------
+const OVERPASS=['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter'];
+let rings=[], rbBox=null, rbLoading=false, rbState=null;
+const toXY=(o,p)=>({x:(p.lng-o.lng)*111320*Math.cos(rad(o.lat)), y:(p.lat-o.lat)*110540});
+function distToRing(r,p){
+  const n=r.nodes; let best=1e9, inside=false;
+  for(let i=0,j=n.length-1;i<n.length;j=i++){
+    const a=toXY(p,n[j]), b=toXY(p,n[i]), dx=b.x-a.x, dy=b.y-a.y, L2=dx*dx+dy*dy;
+    let t=L2?-(a.x*dx+a.y*dy)/L2:0; t=Math.max(0,Math.min(1,t));
+    best=Math.min(best,Math.hypot(a.x+t*dx,a.y+t*dy));
+    if((a.y>0)!==(b.y>0) && 0 < a.x+(b.x-a.x)*(0-a.y)/(b.y-a.y)) inside=!inside;
+  }
+  return inside?0:best;
+}
+function ringAt(p,m){ for(const r of rings){ if(dist(p,r.c)>r.rad+m+20) continue; if(distToRing(r,p)<=m) return r; } return null; }
+async function loadRings(p){
+  if(rbLoading) return;
+  if(rbBox && p.lat>rbBox.s+0.007 && p.lat<rbBox.n-0.007 && p.lng>rbBox.w+0.01 && p.lng<rbBox.e-0.01) return;
+  rbLoading=true;
+  const b={s:p.lat-0.02,n:p.lat+0.02,w:p.lng-0.03,e:p.lng+0.03}, bb=`${b.s},${b.w},${b.n},${b.e}`;
+  const q=`[out:json][timeout:25];way[junction~"^(roundabout|circular)$"][highway](${bb})->.r;.r out body geom;node(w.r)->.n;`+
+    `way(bn.n)[highway~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|road|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$"][junction!~"^(roundabout|circular)$"][service!~"^(parking_aisle|driveway|drive-through)$"];out body;`;
+  for(const url of OVERPASS){
+    try{ const r=await fetch(url,{method:'POST',body:'data='+encodeURIComponent(q),headers:{'Content-Type':'application/x-www-form-urlencoded'}});
+      if(!r.ok) continue; buildRings((await r.json()).elements); rbBox=b; break; }catch(e){}
+  }
+  rbLoading=false;
+}
+function buildRings(els){
+  const rw=[], other=[];
+  for(const e of els){ if(e.type!=='way'||!e.tags) continue; const j=e.tags.junction; (j==='roundabout'||j==='circular'?rw:other).push(e); }
+  const links=new Set(), exits=new Set();
+  for(const w of other){
+    const ow=w.tags.oneway, n=w.nodes, hw=w.tags.highway;
+    const one = ow==='yes'||ow==='true'||ow==='1'||((hw==='motorway'||hw==='motorway_link')&&ow!=='no');
+    n.forEach((id,i)=>{
+      links.add(id);
+      if(ow==='-1'){ if(i>0) exits.add(id); }           // sentido invertido
+      else if(one){ if(i<n.length-1) exits.add(id); }   // só se pode sair se a estrada parte daqui
+      else exits.add(id);
+    });
+  }
+  const used=new Set(), byFirst=new Map(), out=[];
+  rw.forEach(w=>byFirst.set(w.nodes[0],w));
+  for(const w of rw){
+    if(used.has(w.id)) continue;
+    const seq=[]; let cur=w, guard=0;
+    while(cur && !used.has(cur.id) && guard++<60){
+      used.add(cur.id);
+      cur.nodes.forEach((id,i)=>{ if(seq.length&&i===0) return; seq.push({id,lat:cur.geometry[i].lat,lng:cur.geometry[i].lon}); });
+      const end=cur.nodes[cur.nodes.length-1]; if(end===seq[0].id) break; cur=byFirst.get(end);
+    }
+    if(seq.length<4 || seq[seq.length-1].id!==seq[0].id) continue;   // só anéis fechados
+    seq.pop();
+    const c={lat:seq.reduce((s,p)=>s+p.lat,0)/seq.length, lng:seq.reduce((s,p)=>s+p.lng,0)/seq.length};
+    const radm=Math.max(...seq.map(p=>dist(c,p))); if(radm>150) continue;
+    out.push({nodes:seq, c, rad:radm, links:seq.map(p=>links.has(p.id)), exits:seq.map(p=>exits.has(p.id))});
+  }
+  rings=out;
+}
+// conta as saídas no sentido de circulação (o OSM desenha as rotundas no sentido do trânsito)
+function exitNumber(r,entryPt,exitPt){
+  const n=r.nodes, near=(pt,mask)=>{let bi=-1,bd=1e9; n.forEach((p,i)=>{ if(!mask[i]) return; const d=dist(p,pt); if(d<bd){bd=d;bi=i;} }); return bi;};
+  const ie=near(entryPt,r.links), io=near(exitPt,r.exits);
+  if(ie<0||io<0) return null;
+  let cnt=0, i=ie;
+  for(let k=0;k<n.length;k++){ i=(i+1)%n.length; if(r.exits[i]) cnt++; if(i===io) return cnt; }
+  return null;
+}
+function finishRb(){
+  const s=rbState; rbState=null; lastTurnAt=s.last;
+  const n=exitNumber(s.ring,s.first,s.last); if(!n) return;
+  const ev={lat:s.first.lat,lng:s.first.lng,exit:n,t:Date.now()};
+  db.ref('trips/'+trip+'/turns').push(ev); addEvMarker(ev,24);
+}
 
 // ---------- carrinha da frente ----------
 let path=[], lastTurnAt=null, lastSent=0;
@@ -157,6 +240,12 @@ function startLead(){
   watchId=navigator.geolocation.watchPosition(onLeadPos,e=>$('info').textContent='Sem GPS: '+e.message,
     {enableHighAccuracy:true,maximumAge:0,timeout:15000});
   $('info').textContent='Código '+trip+' · à espera do GPS…';
+  db.ref('trips/'+trip+'/follower').on('value',sn=>{
+    const v=sn.val(); if(!v) return; folPos=v; folRecv=Date.now();
+    if(!meMk){ meMk=L.marker(v,{icon:icon('#3b82f6')}).addTo(map); banner('🚐 O colega de trás está ligado',4000); speak('O colega de trás está ligado'); }
+    meMk.setLatLng(v); leadInfo();
+  });
+  setInterval(leadInfo,5000);
 }
 function showQr(){
   const url=location.origin+location.pathname+'?seguir='+trip;
@@ -168,14 +257,32 @@ function onLeadPos(p){
   const pt={lat:c.latitude,lng:c.longitude,t:Date.now()};
   if(!leadMk){leadMk=L.marker(pt,{icon:icon('#f97316')}).addTo(map);map.setView(pt,17);}
   leadMk.setLatLng(pt); trackHeading(pt,c); if(follow) map.panTo(pt);
-  const kmh=c.speed!=null?Math.round(c.speed*3.6):null;
-  $('info').textContent='Código '+trip+(kmh!=null?' · '+kmh+' km/h':'')+' · a enviar';
+  leadKmh=c.speed!=null?Math.round(c.speed*3.6):null; leadPt=pt; leadInfo();
   const now=Date.now();
   if(now-lastSent>1500){lastSent=now;db.ref('trips/'+trip+'/pos').set({...pt,speed:c.speed||0});}
   if(path.length && dist(path[path.length-1],pt)<6) return;   // parado ou ruído
   path.push(pt); trail.addLatLng(pt);
   db.ref('trips/'+trip+'/trail').push({lat:pt.lat,lng:pt.lng});
-  detectTurn(pt);
+  loadRings(pt);
+  const r=ringAt(pt,15);
+  if(r){ if(!rbState||rbState.ring!==r) rbState={ring:r,first:pt,last:pt}; else rbState.last=pt; }
+  else if(rbState && distToRing(rbState.ring,pt)>30) finishRb();
+  if(!rbState) detectTurn(pt);
+}
+let leadKmh=null, leadPt=null, folPos=null, folRecv=0, lastFarWarn=0;
+function leadInfo(){
+  if(mode!=='lead') return;
+  let t='Código '+trip+(leadKmh!=null?' · '+leadKmh+' km/h':'');
+  if(!folPos) t+=' · à espera do colega';
+  else{
+    const age=Math.round((Date.now()-folRecv)/1000);
+    if(age>30) t+=' · ⚠️ sem sinal do colega há '+age+' s';
+    else if(leadPt){
+      const d=dist(leadPt,folPos); t+='<br>Colega atrás: '+fmt(d);
+      if(d>600 && Date.now()-lastFarWarn>120000){ lastFarWarn=Date.now(); banner('🐢 O colega ficou a '+fmt(d),6000); speak('O colega ficou a '+metros(d)); vibrate([300,100,300]); }
+    }
+  }
+  $('info').innerHTML=t;
 }
 // procura um ponto A ~25 m atrás e um ponto B ~25 m antes de A; compara as direções
 function detectTurn(P){
@@ -184,17 +291,18 @@ function detectTurn(P){
   if(!A) return;
   for(let k=ia-1;k>=0;k--){if(dist(path[k],A)>=25){B=path[k];break;}}
   if(!B) return;
+  if(ringAt(A,15)||ringAt(B,15)) return;        // curvas de rotunda são tratadas à parte
   let diff=bearing(A,P)-bearing(B,A); diff=((diff+540)%360)-180;
   if(Math.abs(diff)<50||Math.abs(diff)>160) return;
   if(lastTurnAt && dist(lastTurnAt,A)<60) return;
   lastTurnAt=A;
   const dir=diff>0?'direita':'esquerda';
-  db.ref('trips/'+trip+'/turns').push({lat:A.lat,lng:A.lng,dir,t:Date.now()});
-  L.marker(A,{icon:L.divIcon({className:'',html:`<div style="font-size:26px">${arrow(dir)}</div>`,iconSize:[30,30],iconAnchor:[15,15]})}).addTo(turnLayer);
+  const ev={lat:A.lat,lng:A.lng,dir,t:Date.now()};
+  db.ref('trips/'+trip+'/turns').push(ev); addEvMarker(ev,26);
 }
 
 // ---------- carrinha de trás ----------
-let turns=[], me=null, lead=null, lastLeadT=0;
+let turns=[], me=null, lead=null, lastLeadT=0, lastMeSent=0;
 function startFollow(code){
   if(!initDb()) return;
   trip=code.toUpperCase().trim(); mode='follow';
@@ -202,7 +310,7 @@ function startFollow(code){
     if(!s.exists()){$('homeMsg').textContent='Código não encontrado: '+trip;mode=null;return;}
     startMap(); $('info').textContent='Ligado ao código '+trip+' · à espera da carrinha da frente…';
     db.ref('trips/'+trip+'/pos').on('value',sn=>{
-      const v=sn.val(); if(!v) return; lead=v; lastLeadT=v.t;
+      const v=sn.val(); if(!v) return; lead=v; lastLeadT=Date.now();
       if(!leadMk) {leadMk=L.marker(v,{icon:icon('#f97316')}).addTo(map); recenter();}
       leadMk.setLatLng(v); updateInfo(); if(follow) recenter();
     });
@@ -210,11 +318,13 @@ function startFollow(code){
     let first=true; setTimeout(()=>first=false,3000);   // não anunciar curvas antigas ao entrar
     db.ref('trips/'+trip+'/turns').on('child_added',sn=>{
       const v=sn.val(); v.done=false; turns.push(v);
-      L.marker(v,{icon:L.divIcon({className:'',html:`<div style="font-size:30px">${arrow(v.dir)}</div>`,iconSize:[34,34],iconAnchor:[17,17]})}).addTo(turnLayer);
+      addEvMarker(v,28);
       if(me && dist(me,v)<25) v.done=true;
       if(!first){
-        const d=me?' a '+fmt(dist(me,v)):'';
-        banner(arrow(v.dir)+' Virou à '+v.dir+d); speak('A carrinha da frente virou à '+v.dir+(me?', a '+fmt(dist(me,v)).replace(' m',' metros').replace(' km',' quilómetros'):'')); vibrate([200,100,200]);
+        const d=me?' a '+fmt(dist(me,v)):'', ds=me?', a '+metros(dist(me,v)):'';
+        if(v.exit){ banner('🔄 Saiu na '+v.exit+'.ª saída da rotunda'+d); speak('A carrinha da frente saiu na '+ord(v.exit)+' saída da rotunda'+ds); }
+        else{ banner(arrow(v.dir)+' Virou à '+v.dir+d); speak('A carrinha da frente virou à '+v.dir+ds); }
+        vibrate([200,100,200]);
       }
     });
     db.ref('trips/'+trip+'/active').on('value',sn=>{if(sn.val()===false){banner('A carrinha da frente terminou a viagem',10000);speak('A carrinha da frente terminou a viagem');}});
@@ -227,11 +337,17 @@ function onMyPos(p){
   me={lat:p.coords.latitude,lng:p.coords.longitude};
   if(!meMk){meMk=L.marker(me,{icon:icon('#3b82f6')}).addTo(map);recenter();}
   meMk.setLatLng(me); trackHeading(me,p.coords); updateInfo(); if(follow) recenter();
+  const now=Date.now(); if(now-lastMeSent>2000){ lastMeSent=now; db.ref('trips/'+trip+'/follower').set({...me,t:now}); }
   // avisa quando chegamos perto de uma curva onde a da frente virou
   const next=turns.find(t=>!t.done);
   if(next){
     const d=dist(me,next);
-    if(d<70 && !next.warned){next.warned=true;banner(arrow(next.dir)+' Vira à '+next.dir+' agora',7000);speak('Vira à '+next.dir+' agora');vibrate([400,150,400]);}
+    if(d<(next.exit?120:70) && !next.warned){
+      next.warned=true;
+      if(next.exit){ banner('🔄 Na rotunda, '+next.exit+'.ª saída',8000); speak('Na rotunda, sai na '+ord(next.exit)+' saída'); }
+      else{ banner(arrow(next.dir)+' Vira à '+next.dir+' agora',7000); speak('Vira à '+next.dir+' agora'); }
+      vibrate([400,150,400]);
+    }
     if(d<20) next.done=true;
   }
 }
@@ -241,7 +357,7 @@ function updateInfo(){
   let t= lead ? (me?'À frente: '+fmt(dist(me,lead)):'A carrinha da frente está no mapa') : 'À espera da carrinha da frente…';
   if(lead && age>20) t+=' · ⚠️ sem sinal há '+age+' s';
   const next=turns.find(x=>!x.done);
-  if(next&&me) t+='<br>Próxima: '+arrow(next.dir)+' '+next.dir+' a '+fmt(dist(me,next));
+  if(next&&me) t+='<br>Próxima: '+evShort(next)+' a '+fmt(dist(me,next));
   $('info').innerHTML=t;
 }
 
